@@ -5,7 +5,9 @@
 > **Guiding principle:** The backend enforces safety. The AI interprets requests. TrustShield displays verifiable evidence.
 
 - **GitHub Repository:** https://github.com/Akashyadav2826/twiggy-genie
-- **Public HTTPS App / MCP URL:** Pending cloud hosting deployment (`render.yaml`, `railway.json`, and `Dockerfile` are ready in this repo)
+- **Public HTTPS App URL:** https://twiggy-genie-production-a4f35b0c.up.railway.app
+- **Public Remote MCP Endpoint:** https://twiggy-genie-production-a4f35b0c.up.railway.app/mcp
+- **Health Check:** https://twiggy-genie-production-a4f35b0c.up.railway.app/api/health
 
 ---
 

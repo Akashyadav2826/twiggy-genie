@@ -28,11 +28,12 @@ COPY data/*.json ./seed-data/
 COPY data/*.csv ./seed-data/
 
 # Persistent SQLite volume mount point
-RUN mkdir -p /app/data && chown -R node:node /app
-USER node
+# Note: Railway mounts new persistent volumes as root:root, so run as root (or chown at startup)
+# to ensure SQLite can create/open DB_PATH on the mounted volume.
+RUN mkdir -p /app/data
 
 EXPOSE 3001
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3001) + '/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
-CMD ["node", "dist/server/server/index.js"]
+CMD ["sh", "-c", "mkdir -p /app/data && exec node dist/server/server/index.js"]
