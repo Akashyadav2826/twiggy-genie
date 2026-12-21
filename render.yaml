@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: twiggy-genie-trustshield
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    autoDeploy: true
+    disk:
+      name: twiggy-data
+      mountPath: /app/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 3001
+      - key: DB_PATH
+        value: /app/data/twiggy_genie.sqlite
+      - key: DATA_DIR
+        value: /app/seed-data
+      - key: ALLOW_ADMIN_DEMO_TOGGLE
+        value: "false"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: EVAL_TOKEN_SECRET
+        generateValue: true
+      - key: CORS_ORIGIN
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
