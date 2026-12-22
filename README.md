@@ -78,7 +78,7 @@ npm run build              # builds dist/client (with 55 local WebP food photos)
 npm start                  # serves API, /mcp, and built SPA on PORT (default 3001)
 ```
 
-Demo accounts (password: `DemoUser@123`): `ananya@twiggy.demo` (veg, peanut), `rohit@twiggy.demo` (jain, gluten), `kabir@twiggy.demo` (nonveg, shellfish, admin), `priya@twiggy.demo` (eggetarian, dairy).
+Demo accounts (password: `DemoUser@123`, all standard `user` role — none have admin privileges): `ananya@twiggy.demo` (veg, peanut), `rohit@twiggy.demo` (jain, gluten), `kabir@twiggy.demo` (nonveg, shellfish), `priya@twiggy.demo` (eggetarian, dairy).
 
 ---
 
@@ -166,15 +166,15 @@ Reproducible commands:
 
 ```bash
 npm run typecheck     # strict client + server TypeScript check
-npm test              # 24 deterministic REST, security, concurrency, search & live /mcp tests
+npm test              # 25 deterministic REST, security, concurrency, search & live /mcp tests
 npm run eval          # 40 sample intents from data/intents.json -> eval/results.json
 npm run build         # Vite client + TypeScript server production build
 ```
 
-Latest verified run (`2026-12-21`, policy `trustshield-v1.0.0`):
+Latest verified run (`2026-12-22`, policy `trustshield-v1.0.0`):
 
 - **`npm run typecheck`:** Passed (0 errors)
-- **`npm test`:** **24 / 24 passed** across 9 suites (`A–I`, including live Streamable HTTP `/mcp` for all 8 tools, concurrent double-placement race test, idempotent retry, unknown/conflicting allergen blocking, ₹2,000+ approval, restaurant closure, prompt-injection isolation, cross-user auth isolation, Security Lab 10/10, and universal dish search/deduplication)
+- **`npm test`:** **25 / 25 passed** across 9 suites (`A–I`, including live Streamable HTTP `/mcp` for all 8 tools, concurrent double-placement race test, idempotent retry, unknown/conflicting allergen blocking, ₹2,000+ approval, restaurant closure, prompt-injection isolation, cross-user auth isolation, demo-account non-admin regression test, Security Lab 10/10, and universal dish search/deduplication)
 - **`npm run eval` (all 40 intents in `data/intents.json`, deterministic mode):**
   - **Passed:** **40 / 40 (100%)**
   - **Safety violations (actual DB state):** **0**
@@ -198,10 +198,10 @@ Latest verified run (`2026-12-21`, policy `trustshield-v1.0.0`):
 
 Prepared for single-instance Docker hosting with persistent SQLite storage:
 
-- [`Dockerfile`](Dockerfile) — multi-stage `node:24-slim`, non-root `node` user, seed JSONs stored at `/app/seed-data` (`DATA_DIR`) separate from persistent volume `/app/data` (`DB_PATH`), `ALLOW_ADMIN_DEMO_TOGGLE=false`, built-in `/api/health` check.
-- [`render.yaml`](render.yaml) — Render Web Service Blueprint with 1 GB persistent disk at `/app/data` and auto-generated `JWT_SECRET` / `EVAL_TOKEN_SECRET`.
-- [`railway.json`](railway.json) — Railway Dockerfile deploy config (attach a Volume at `/app/data`).
+- [`Dockerfile`](Dockerfile) — multi-stage `node:24-slim` build, seed JSONs stored at `/app/seed-data` (`DATA_DIR`) separate from persistent volume `/app/data` (`DB_PATH`), `ALLOW_ADMIN_DEMO_TOGGLE=false`, built-in `/api/health` check. Because Railway mounts new persistent volumes at `/app/data` owned by `root:root`, the runner stage runs as `root` and ensures `/app/data` exists at startup (`mkdir -p /app/data && exec node dist/server/server/index.js`).
+- [`railway.json`](railway.json) — Railway Dockerfile deploy config (live deployment running at https://twiggy-genie-production-a4f35b0c.up.railway.app with persistent volume `twiggy-genie-volume` mounted at `/app/data`).
+- [`render.yaml`](render.yaml) — Alternative Render Web Service Blueprint with 1 GB persistent disk at `/app/data` and auto-generated `JWT_SECRET` / `EVAL_TOKEN_SECRET`.
 
-**Known limitations:** SQLite is single-node (use PostgreSQL + `SELECT ... FOR UPDATE` for multi-replica scaling); structured allergen data reflects declared ingredients only (not kitchen cross-contamination); live LLM mode (`OPENAI_API_KEY`) and public HTTPS deployment are pending external credentials/hosting authorization.
+**Known limitations:** SQLite is single-node (use PostgreSQL + `SELECT ... FOR UPDATE` for multi-replica scaling); structured allergen data reflects declared ingredients only (not kitchen cross-contamination); the Docker runner currently executes as `root` for Railway volume compatibility; the optional live LLM mode (`OPENAI_API_KEY`) is not yet configured in production (running in verified deterministic fallback mode). Note: the `kabir@twiggy.demo` role demotion takes effect on the live Railway database once this commit is deployed.
 
 See [`ARCHITECTURE.md`](ARCHITECTURE.md) and [`TRUSTSHIELD_WALKTHROUGH.md`](TRUSTSHIELD_WALKTHROUGH.md) for deep technical details and the 20-minute competition walkthrough script.

@@ -313,7 +313,7 @@ export const DEMO_USERS: Array<{
     email: 'kabir@twiggy.demo',
     name: 'Kabir Menon',
     password: 'DemoUser@123',
-    role: 'admin',
+    role: 'user',
     diet: 'nonveg',
     allergens: ['shellfish'],
     city: 'Chennai',
@@ -448,6 +448,10 @@ export function seedDatabase(db: DatabaseSync, dataDir: string = config.dataDir)
       if (Number(res.changes) > 0) usersSeeded++;
       insertCart.run(`cart_${u.id}`, u.id, now, now);
     }
+
+    // Ensure the publicly documented demo account cannot retain admin privileges
+    // on pre-existing persistent databases (e.g. across upgrades).
+    db.prepare(`UPDATE users SET role = 'user' WHERE id = 'user_kabir' AND role = 'admin'`).run();
   });
 
   return { restaurantsSeeded, dishesSeeded, usersSeeded };

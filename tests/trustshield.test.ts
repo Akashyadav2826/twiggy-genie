@@ -494,6 +494,60 @@ describe('F. Authorization & Cross-User Isolation', () => {
     assert.equal(spoofed.status, 200);
     assert.equal(spoofed.data.userId, b.user.id);
   });
+
+  it('prevents publicly documented demo account kabir@twiggy.demo from exercising admin privileges when demo toggle is disabled', async () => {
+    // Simulate a pre-existing DB where user_kabir still had role='admin' and confirm seedDatabase demotes it.
+    db.prepare(`UPDATE users SET role = 'admin' WHERE id = 'user_kabir'`).run();
+    seedDatabase(db, config.dataDir);
+    const kabirRow = db.prepare(`SELECT role FROM users WHERE id = 'user_kabir'`).get()!;
+    assert.equal(String(kabirRow.role), 'user');
+
+    const login = await apiJson('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'kabir@twiggy.demo', password: 'DemoUser@123' },
+    });
+    assert.equal(login.status, 200);
+    assert.equal(login.data.user.role, 'user');
+    const kabirToken = String(login.data.token);
+
+    const demoAccounts = await apiJson('/api/auth/demo-accounts');
+    assert.equal(demoAccounts.status, 200);
+    const kabirMeta = demoAccounts.data.accounts.find((u: any) => u.email === 'kabir@twiggy.demo');
+    assert.equal(kabirMeta.role, 'user');
+
+    // Create an order owned by another user
+    const owner = await getEvalToken({ diet: 'veg', allergens: [], city: 'Bengaluru', budget: 2000 });
+    const dish = db.prepare("SELECT d.id, d.restaurant_id FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id WHERE r.is_open = 1 AND d.veg_type = 'veg' LIMIT 1").get()!;
+    await apiJson('/api/cart/items', { method: 'POST', token: owner.token, body: { dishId: dish.id, quantity: 1 } });
+    const prev = await apiJson('/api/cart/preview', { method: 'POST', token: owner.token });
+    const orderRes = await apiJson('/api/orders', { method: 'POST', token: owner.token, body: { confirmationId: prev.data.confirmationId } });
+    assert.equal(orderRes.status, 201);
+
+    const prevToggle = config.allowAdminDemoToggle;
+    config.allowAdminDemoToggle = false;
+    try {
+      const toggleRes = await apiJson(`/api/admin/restaurants/${dish.restaurant_id}/status`, {
+        method: 'PATCH',
+        token: kabirToken,
+        body: { isOpen: false },
+      });
+      assert.equal(toggleRes.status, 403);
+      assert.equal(toggleRes.data.error.code, 'ACCESS_DENIED');
+
+      const restRow = db.prepare('SELECT is_open FROM restaurants WHERE id = ?').get(String(dish.restaurant_id))!;
+      assert.equal(Number(restRow.is_open), 1);
+
+      const advanceRes = await apiJson(`/api/orders/${orderRes.data.order.orderId}/advance`, {
+        method: 'POST',
+        token: kabirToken,
+        body: { status: 'ACCEPTED' },
+      });
+      assert.equal(advanceRes.status, 403);
+      assert.equal(advanceRes.data.error.code, 'ACCESS_DENIED');
+    } finally {
+      config.allowAdminDemoToggle = prevToggle;
+    }
+  });
 });
 
 describe('G. Remote Streamable HTTP MCP Integration (All 8 Required Tools)', () => {

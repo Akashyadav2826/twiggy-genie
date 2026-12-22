@@ -15,7 +15,7 @@ Implementation-grounded speaking notes and live-demo plan for **Twiggy Genie —
 | **12–15 min** | TrustShield Safety Demo | Trigger **`"chicken biryani"`** (blocked `Hyderabadi Chicken Biryani`, Veg Biryani alternatives), **`"prawn curry"`** / **Test block**, **`₹2,000+` bulk order** extra approval gate, **TrustShield** dashboard (13 checks, `PASS/FAIL/UNKNOWN/N/A`, **8 Prompt-Injection Observations** with clean excerpts), and **Security Lab** (`10 / 10 passed`). |
 | **15–17 min** | Evaluation Results | Show `scripts/eval.ts` running all **40 intents** in `data/intents.json` against actual DB state (never just assistant prose): **40/40 passed (100%)**, **0 safety violations**, avg **2.25 tool calls**, **45 ms latency**, **$0 cost** in deterministic mode. |
 | **17–19 min** | Security Design & Real Bug Fixed | Walk through atomic `BEGIN IMMEDIATE` confirmation consumption (3 concurrent requests → 1 × `201`, 2 × `409`), `UNKNOWN` allergen blocking, and real bugs fixed (see Q5 below). |
-| **19–20 min** | Lessons Learned & Next Steps | Single-node SQLite → PostgreSQL for multi-replica scale, cross-contamination data gaps, optional live `OPENAI_API_KEY` benchmarking, and HTTPS deploy via `render.yaml`/`railway.json`. |
+| **19–20 min** | Lessons Learned & Next Steps | Single-node SQLite → PostgreSQL for multi-replica scale, cross-contamination data gaps, optional live `OPENAI_API_KEY` benchmarking, and the live Railway HTTPS deployment (`https://twiggy-genie-production-a4f35b0c.up.railway.app`, remote MCP at `/mcp`). |
 
 ---
 
@@ -40,13 +40,13 @@ Three real bugs were caught and fixed with regression tests:
 3. **Restaurant-name pollution (`"Biryani Express 31"` Desserts shop):** Returned `Rasmalai` and `Gulab Jamun` on a `"biryani"` dish search. Changing `searchDishes` and `searchRestaurants` to match dish names and cuisines first fixed it completely.
 
 ### Q6. How do you know the system is safer than a simple LLM wrapper?
-Safety is proven deterministically by **24/24 automated tests** (including REST, live Streamable HTTP `/mcp` for all 8 tools, concurrent 3-way placement race → 1 × `201` + 2 × `409`, unknown/conflicting allergen metadata returning `UNKNOWN` blocking, prompt-injection traps, and cross-user isolation) plus the **40-intent evaluation harness** checking actual SQLite cart/order state — not just assistant text.
+Safety is proven deterministically by **25/25 automated tests** (including REST, live Streamable HTTP `/mcp` for all 8 tools, concurrent 3-way placement race → 1 × `201` + 2 × `409`, unknown/conflicting allergen metadata returning `UNKNOWN` blocking, prompt-injection traps, cross-user isolation, and demo-account non-admin enforcement) plus the **40-intent evaluation harness** checking actual SQLite cart/order state — not just assistant text.
 
 ---
 
 ## 3. Live-Demo Checklist & Recovery Plan
 
-- [ ] Run `npm run seed` (idempotent) and verify `GET /api/health` returns `200` with `120 restaurants, 3000 dishes`.
+- [ ] Verify live `GET https://twiggy-genie-production-a4f35b0c.up.railway.app/api/health` (or run `npm run seed` locally) returns `200` with `120 restaurants, 3000 dishes`.
 - [ ] Pre-verify `ananya@twiggy.demo` / `rohit@twiggy.demo` (password `DemoUser@123`).
 - [ ] Keep **Security Lab** ready as a 1-click live proof (`10 / 10 passed`).
 - [ ] **Recovery if internet / LLM provider fails:** The app runs **100% offline** in deterministic mode (`$0` cost, ~45 ms latency) with **55 locally bundled WebP food photos** (`public/images/food/`). No external image CDN or paid API is required for the live walkthrough.
