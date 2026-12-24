@@ -48,6 +48,12 @@ export interface RecordAuditParams {
 export function recordAuditEvent(db: DatabaseSync, params: RecordAuditParams): AuditEventView {
   const eventId = `evt_${crypto.randomUUID()}`;
   const timestamp = new Date().toISOString();
+  const safeResourceId =
+    params.resourceType === 'confirmation' &&
+    params.resourceId.startsWith('conf_') &&
+    params.resourceId.length > 14
+      ? `${params.resourceId.slice(0, 10)}…`
+      : params.resourceId;
   const safeEvidence = params.evidence
     ? (sanitizeValue(params.evidence) as Record<string, unknown>)
     : null;
@@ -65,7 +71,7 @@ export function recordAuditEvent(db: DatabaseSync, params: RecordAuditParams): A
     params.actorId,
     params.correlationId ?? null,
     params.resourceType,
-    params.resourceId,
+    safeResourceId,
     params.result,
     params.reasonCode,
     params.message,
@@ -80,7 +86,7 @@ export function recordAuditEvent(db: DatabaseSync, params: RecordAuditParams): A
     actorId: params.actorId,
     correlationId: params.correlationId ?? null,
     resourceType: params.resourceType,
-    resourceId: params.resourceId,
+    resourceId: safeResourceId,
     result: params.result,
     reasonCode: params.reasonCode,
     message: params.message,
