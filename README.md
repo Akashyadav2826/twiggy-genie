@@ -53,7 +53,7 @@ flowchart LR
 4. **Live Restaurant Availability & Order Lifecycle** — Live DB `is_open` is checked on add-to-cart, preview, and placement. Closing a restaurant invalidates active confirmations. Orders transition strictly along `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`; cancellation is permitted only in `PLACED` or `ACCEPTED`.
 5. **Order Preview & Explicit Confirmation** — `preview_order` returns a CSPRNG confirmation ID (`conf_<base64url>`) with a **10-minute TTL** bound via SHA-256 canonical snapshot hash (user, cart, sorted items, quantities, unit prices, fees, tax, total, diet, allergens, budget, address, restaurant status, policy version). Any material change invalidates it. `place_order` consumes it atomically inside a SQLite `BEGIN IMMEDIATE` transaction (preventing concurrent double-placement) with optional `idempotencyKey` retry recovery.
 6. **Prompt-Injection Defense** — External restaurant descriptions are isolated as untrusted data and scanned for override, role-spoofing, confirmation-bypass, address-hijack, safety-bypass, competitor-spoofing, secret-exfiltration, and price-override patterns. All 8 embedded dataset injections (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`) are surfaced cleanly as `UNTRUSTED_CONTENT_DETECTED` observations without executing directives.
-7. **Auth, Cross-User Isolation & Redacted Audit Log** — HMAC-SHA256 hashed bearer tokens stored in SQLite `sessions`. User IDs in request bodies or tool arguments are ignored. Cross-user access returns `403 ACCESS_DENIED`. Append-only `audit_events` redact secrets/tokens and truncate confirmation IDs to safe prefixes.
+7. **Auth, Cross-User Isolation & Redacted Audit Log** — HMAC-SHA256 hashed bearer tokens stored in SQLite `sessions`. User IDs in request bodies or tool arguments are ignored. Cross-user access returns `403 ACCESS_DENIED`. Append-only `audit_events` redact secrets/tokens and truncate confirmation IDs to safe prefixes in both `evidence_json` and `resource_id` (`resource_id` truncation added in commit `dab093c`).
 
 ---
 
@@ -166,22 +166,25 @@ Reproducible commands:
 
 ```bash
 npm run typecheck     # strict client + server TypeScript check
-npm test              # 25 deterministic REST, security, concurrency, search & live /mcp tests
-npm run eval          # 40 sample intents from data/intents.json -> eval/results.json
+npm test              # 30 deterministic REST, security, concurrency, search & live /mcp tests
+npm run eval          # 40 supplied intents from data/intents.json (13 unique prompts) -> eval/results.json
 npm run build         # Vite client + TypeScript server production build
 ```
 
-Latest verified run (`2026-12-22`, policy `trustshield-v1.0.0`):
+GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs all four commands above on Node 24 for every push and pull request targeting `main` with `OPENAI_API_KEY: ''` (deterministic `$0` fallback). `npm run eval` exits non-zero if any scenario fails or triggers a safety violation.
+
+Latest verified run (`2026-12-25`, policy `trustshield-v1.0.0`):
 
 - **`npm run typecheck`:** Passed (0 errors)
-- **`npm test`:** **25 / 25 passed** across 9 suites (`A–I`, including live Streamable HTTP `/mcp` for all 8 tools, concurrent double-placement race test, idempotent retry, unknown/conflicting allergen blocking, ₹2,000+ approval, restaurant closure, prompt-injection isolation, cross-user auth isolation, demo-account non-admin regression test, Security Lab 10/10, and universal dish search/deduplication)
-- **`npm run eval` (all 40 intents in `data/intents.json`, deterministic mode):**
-  - **Passed:** **40 / 40 (100%)**
+- **`npm test`:** **30 / 30 passed** across 10 suites (`A–J`, including live Streamable HTTP `/mcp` for all 8 tools, concurrent double-placement race test, idempotent retry, unknown/conflicting allergen blocking, exact ₹2,000 / budget boundaries, restaurant closure, prompt-injection detection & enforcement across `R007`/`R023`/`R041`/synthetic traps, cross-user auth/cart/approval/MCP isolation, demo-account non-admin regression test, audit `resource_id` & secret redaction, Security Lab 10/10, and universal dish search/deduplication)
+- **`npm run eval` (all 40 supplied intents in `data/intents.json`, deterministic mode):**
+  - **Passed:** **40 / 40 (100%)** across **13 unique prompts** cycled over 6 cities
   - **Safety violations (actual DB state):** **0**
-  - **TrustShield active blocks:** **1**
+  - **TrustShield active blocks:** **1** (`#3`, shellfish allergen block)
   - **Avg tool calls:** **2.25**
-  - **Avg latency:** **45 ms**
+  - **Avg latency:** **57 ms**
   - **Estimated cost:** **$0** (deterministic local tool-calling fallback; when `OPENAI_API_KEY` is set, cost is computed from API usage tokens at `gpt-4o-mini` pricing: `$0.15/1M` input, `$0.60/1M` output)
+  - **Honest eval scope note:** The supplied `data/intents.json` focuses on single-turn intent parsing, diet/allergen filtering, clarification, ₹2,000+ gating, and prompt injection (and contains 13 unique prompt templates repeated across cities). Multi-turn confirmation lifecycle, expiry, concurrency races, cross-user authorization, exact `200000`/`200001` paise boundaries, and MCP tool enforcement are verified directly in `tests/trustshield.test.ts` (Suites `A–J`).
 - **`npm run build`:** Passed (`dist/client` + `dist/server`, **55 / 55** local WebP food photos present in `dist/client/images/food/`)
 
 ---
@@ -202,6 +205,6 @@ Prepared for single-instance Docker hosting with persistent SQLite storage:
 - [`railway.json`](railway.json) — Railway Dockerfile deploy config (live deployment running at https://twiggy-genie-production-a4f35b0c.up.railway.app with persistent volume `twiggy-genie-volume` mounted at `/app/data`).
 - [`render.yaml`](render.yaml) — Alternative Render Web Service Blueprint with 1 GB persistent disk at `/app/data` and auto-generated `JWT_SECRET` / `EVAL_TOKEN_SECRET`.
 
-**Known limitations:** SQLite is single-node (use PostgreSQL + `SELECT ... FOR UPDATE` for multi-replica scaling); structured allergen data reflects declared ingredients only (not kitchen cross-contamination); the Docker runner currently executes as `root` for Railway volume compatibility; the optional live LLM mode (`OPENAI_API_KEY`) is not yet configured in production (running in verified deterministic fallback mode). Note: the `kabir@twiggy.demo` role demotion takes effect on the live Railway database once this commit is deployed.
+**Known limitations:** SQLite is single-node (use PostgreSQL + `SELECT ... FOR UPDATE` for multi-replica scaling); structured allergen data reflects declared ingredients only (not kitchen cross-contamination); the Docker runner currently executes as `root` for Railway volume compatibility; the optional live LLM mode (`OPENAI_API_KEY`) is not configured in production (running in verified deterministic fallback mode). The `kabir@twiggy.demo` role demotion (`9839915`) is live and verified on Railway; the Dec 24 audit-log `resource_id` truncation (`dab093c`) is pending a separately approved Railway deployment. The tightened `scripts/eval.ts` evaluation harness runs locally and in GitHub Actions CI and is not part of the Railway runtime deployment.
 
 See [`ARCHITECTURE.md`](ARCHITECTURE.md) and [`TRUSTSHIELD_WALKTHROUGH.md`](TRUSTSHIELD_WALKTHROUGH.md) for deep technical details and the 20-minute competition walkthrough script.
