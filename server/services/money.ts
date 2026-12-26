@@ -93,3 +93,44 @@ export function computeEtaMinutes(
     etaMinutes: Math.max(10, Math.round(maxPrepMinutes) + travelMinutes),
   };
 }
+
+/**
+ * Evaluates whether a clock time falls inside an "HH:MM-HH:MM" schedule,
+ * including overnight windows such as "18:00-02:00" (half-open: [open, close)).
+ * Defaults to IST ("Asia/Kolkata") because the supplied catalog serves 6 Indian cities.
+ * Note: SQLite's `restaurants.is_open` remains the authoritative order-acceptance flag.
+ */
+export function isWithinOpenHours(
+  openHours: string,
+  at: Date = new Date(),
+  timeZone = 'Asia/Kolkata'
+): boolean | null {
+  const match = /^(\d{2}):(\d{2})-(\d{2}):(\d{2})$/.exec(openHours.trim());
+  if (!match) return null;
+  const openHour = Number(match[1]);
+  const openMin = Number(match[2]);
+  const closeHour = Number(match[3]);
+  const closeMin = Number(match[4]);
+  if (openHour > 23 || openMin > 59 || closeHour > 23 || closeMin > 59) return null;
+
+  const startMinutes = openHour * 60 + openMin;
+  const endMinutes = closeHour * 60 + closeMin;
+  if (startMinutes === endMinutes) return true; // 24-hour window
+
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone,
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(at);
+  const hour = Number(parts.find((p) => p.type === 'hour')?.value ?? NaN) % 24;
+  const minute = Number(parts.find((p) => p.type === 'minute')?.value ?? NaN);
+  if (!Number.isFinite(hour) || !Number.isFinite(minute)) return null;
+
+  const currentMinutes = hour * 60 + minute;
+  if (endMinutes > startMinutes) {
+    return currentMinutes >= startMinutes && currentMinutes < endMinutes;
+  }
+  // Overnight window (e.g., 18:00-02:00): open from 18:00-23:59 and 00:00-01:59.
+  return currentMinutes >= startMinutes || currentMinutes < endMinutes;
+}

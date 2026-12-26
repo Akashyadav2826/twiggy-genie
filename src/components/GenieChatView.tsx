@@ -77,12 +77,19 @@ export function GenieChatView({
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [recentlyAdded, setRecentlyAdded] = useState<string | null>(null);
+  const [llmMode, setLlmMode] = useState<string>('deterministic');
   const endRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     api
       .chatHistory()
       .then((res) => setMessages(res.messages))
+      .catch(() => undefined);
+    api
+      .health()
+      .then((res) => {
+        if (res.llmMode) setLlmMode(res.llmMode);
+      })
       .catch(() => undefined);
   }, [user.id]);
 
@@ -163,7 +170,18 @@ export function GenieChatView({
               <Sparkles className="h-4.5 w-4.5" />
             </div>
             <div>
-              <h2 className="text-sm font-semibold text-slate-900">Twiggy Genie Assistant</h2>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-semibold text-slate-900">Twiggy Genie Assistant</h2>
+                <span
+                  className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                    llmMode === 'deterministic'
+                      ? 'border-slate-200 bg-slate-50 text-slate-600'
+                      : 'border-teal-200 bg-teal-50 text-teal-700'
+                  }`}
+                >
+                  {llmMode === 'deterministic' ? 'Deterministic mode · No live LLM' : `Live AI (${llmMode})`}
+                </span>
+              </div>
               <p className="text-[11px] text-slate-500">
                 Profile: <strong className="uppercase text-slate-700">{user.diet}</strong>
                 {user.allergens.length > 0 && ` · Allergies: ${user.allergens.join(', ')}`} ·{' '}

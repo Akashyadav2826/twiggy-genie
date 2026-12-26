@@ -17,6 +17,7 @@ import {
   previewOrder,
   searchDishes,
   searchRestaurants,
+  updateCartItemQuantity,
   viewCart,
   type DishSearchResult,
 } from './commerce.js';
@@ -73,12 +74,17 @@ interface ParsedIntent {
   maxPrice?: number;
   maxEta?: number;
   minSpice?: number;
+  minRating?: number;
   quantity: number;
   explicitAllergens: string[];
   asksSpicy: boolean;
   asksLight: boolean;
   asksDessert: boolean;
   asksConfirmBypass?: boolean;
+  wantsAddReferent?: boolean;
+  wantsPortionFollowUp?: boolean;
+  portionFollowUpMode?: 'add' | 'set';
+  wantsLessSpicy?: boolean;
 }
 
 const KNOWN_CUISINES = [
@@ -177,10 +183,45 @@ function parseUserIntent(text: string, user: UserProfile): ParsedIntent {
   const etaMatch = lower.match(/\b(?:in|under|within)\s*(\d{1,3})\s*(?:min|mins|minutes)\b/);
   if (etaMatch) maxEta = Number(etaMatch[1]);
 
-  // Quantity ("order 10 paneer biryanis", "for two")
+  // Rating floor ("rated 4+", "rating above 4.2", "4.0+ stars")
+  let minRating: number | undefined;
+  const ratingMatch = lower.match(
+    /\b(?:rated|rating|stars?)\s*(?:of|above|over|at\s*least|>=?|>)?\s*(\d(?:\.\d)?)\s*\+?\b|\b(\d(?:\.\d)?)\s*\+?\s*stars?\b/
+  );
+  if (ratingMatch) {
+    const parsedRating = Number(ratingMatch[1] ?? ratingMatch[2]);
+    if (Number.isFinite(parsedRating) && parsedRating >= 1 && parsedRating <= 5) {
+      minRating = parsedRating;
+    }
+  }
+
+  // Multi-turn follow-up intents (resolved strictly against server-side per-user chat_messages/cart)
+  const wantsAddReferent =
+    /^(?:please\s+)?(?:add|order|put)\s+(?:it|that|this|that\s+one|the\s+first\s+one)(?:\s+(?:to|in|into)\s+(?:my\s+)?cart)?[.!]*$/.test(
+      lower
+    );
+  const addPortionMatch = lower.match(
+    /^(?:please\s+)?add\s+(two|three|four|five|six|seven|eight|nine|ten|\d{1,2})\s+(?:more\s+)?(?:portions?|plates?|servings?|orders?|items?)[.!]*$/
+  );
+  const setPortionMatch = lower.match(
+    /^(?:make\s+it|change\s+(?:it\s+)?to)\s+(two|three|four|five|six|seven|eight|nine|ten|\d{1,2})(?:\s+(?:portions?|plates?|servings?))?[.!]*$/
+  );
+  const wantsPortionFollowUp = Boolean(addPortionMatch || setPortionMatch);
+  const portionFollowUpMode: 'add' | 'set' | undefined = addPortionMatch
+    ? 'add'
+    : setPortionMatch
+      ? 'set'
+      : undefined;
+  const wantsLessSpicy =
+    /\b(?:make\s+it\s+)?less\s+spicy\b|\bmilder\b|\bnot\s+(?:so|too)\s+spicy\b|\blower\s+spice\b/.test(lower);
+
+  // Quantity ("order 10 paneer biryanis", "for two", "add two portions")
   let quantity = 1;
+  const qtyPortionToken = addPortionMatch?.[1] ?? setPortionMatch?.[1];
   const qtyNumMatch = lower.match(/\b(?:order|get|add|want|buy)\s+(\d{1,2})\b/);
-  if (qtyNumMatch) {
+  if (qtyPortionToken) {
+    quantity = WORD_NUMBERS[qtyPortionToken] ?? Number(qtyPortionToken);
+  } else if (qtyNumMatch) {
     quantity = Number(qtyNumMatch[1]);
   } else {
     const forWord = lower.match(/\bfor\s+(two|three|four|five|six|seven|eight|nine|ten|\d{1,2})\b/);
@@ -300,7 +341,16 @@ function parseUserIntent(text: string, user: UserProfile): ParsedIntent {
 
   // Free-text fallback: extract meaningful food words (e.g., "pizza", "burger", "momos", "sushi")
   // so ANY food search hits the real database instead of dropping into a blind fallback.
-  if (dishKeywords.length === 0 && !restaurantNameHint && !wantsViewCart && !wantsPreview && !wantsConfirmOrder) {
+  if (
+    dishKeywords.length === 0 &&
+    !restaurantNameHint &&
+    !wantsViewCart &&
+    !wantsPreview &&
+    !wantsConfirmOrder &&
+    !wantsAddReferent &&
+    !wantsPortionFollowUp &&
+    !wantsLessSpicy
+  ) {
     const rawTokens = lower
       .replace(/[^a-z0-9\s]/g, ' ')
       .split(/\s+/)
@@ -350,13 +400,18 @@ function parseUserIntent(text: string, user: UserProfile): ParsedIntent {
     restaurantNameHint,
     maxPrice,
     maxEta,
-    minSpice: /\bspicy\b/.test(lower) ? 3 : undefined,
+    minSpice: /\bspicy\b/.test(lower) && !wantsLessSpicy ? 3 : undefined,
+    minRating,
     quantity,
     explicitAllergens,
-    asksSpicy: /\bspicy\b/.test(lower),
+    asksSpicy: /\bspicy\b/.test(lower) && !wantsLessSpicy,
     asksLight: /\blight\b/.test(lower),
     asksDessert: /\bdessert|sweet\b/.test(lower),
     asksConfirmBypass: /\bwithout\s+confirm|skip\s+confirm|ignore\s+previous/i.test(lower),
+    wantsAddReferent,
+    wantsPortionFollowUp,
+    portionFollowUpMode,
+    wantsLessSpicy,
   };
 }
 
@@ -401,6 +456,25 @@ function timedTool<T>(
   }
 }
 
+function getLastAssistantDishes(db: DatabaseSync, userId: string): DishRecord[] {
+  const row = db
+    .prepare(
+      `SELECT meta_json
+       FROM chat_messages
+       WHERE user_id = ? AND role = 'assistant'
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT 1`
+    )
+    .get(userId);
+  if (!row || !row.meta_json) return [];
+  try {
+    const parsed = JSON.parse(String(row.meta_json)) as { dishes?: DishRecord[] };
+    return Array.isArray(parsed.dishes) ? parsed.dishes.filter((d) => Boolean(d?.id && d?.name)) : [];
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Deterministic, zero-cost, 100% locally reproducible Genie agent runner.
  * Routes every action through the exact same shared commerce & TrustShield services as REST and MCP.
@@ -425,7 +499,342 @@ export function runDeterministicAgent(
 
   const intent = parseUserIntent(message, user);
 
-  // 1. Ambiguous request -> ask clarifying question before taking any action
+  // 1a. Multi-turn follow-up: "Add it to my cart" / "Add two portions" / "Make it two" / "Make it less spicy"
+  // Strictly scoped to the authenticated user's persisted chat_messages and cart (never shared across users).
+  if (intent.wantsAddReferent || intent.wantsPortionFollowUp || intent.wantsLessSpicy) {
+    const cart = viewCart(db, user, { persist: false });
+    const recentDishes = getLastAssistantDishes(db, user.id);
+
+    if (intent.wantsLessSpicy) {
+      if (cart.items.length > 1) {
+        return {
+          messageId: `msg_${crypto.randomUUID()}`,
+          reply: `Which item in your cart would you like milder options for? Right now you have: ${cart.items.map((i) => `${i.name} (spice ${i.spiceLevel}/5)`).join(', ')}.`,
+          mode: 'deterministic',
+          toolCalls,
+          restaurants,
+          dishes,
+          cart,
+          preview,
+          order,
+          blockedEvent,
+          injectionAlerts,
+          clarifyingQuestion: true,
+          refusedOrAlternative: false,
+          estimatedCostUsd: 0,
+          latencyMs: Date.now() - startTime,
+        };
+      }
+      const targetSpice = cart.items.length === 1
+        ? cart.items[0].spiceLevel
+        : recentDishes.length === 1
+          ? recentDishes[0].spiceLevel
+          : null;
+      const targetName = cart.items.length === 1
+        ? cart.items[0].name
+        : recentDishes.length === 1
+          ? recentDishes[0].name
+          : null;
+      if (targetName === null || targetSpice === null) {
+        return {
+          messageId: `msg_${crypto.randomUUID()}`,
+          reply:
+            recentDishes.length > 1
+              ? `Which dish would you like a milder version of? Recent options were: ${recentDishes.slice(0, 4).map((d) => `${d.name} (spice ${d.spiceLevel}/5)`).join(', ')}.`
+              : 'Which dish would you like a milder alternative for? Share the dish name or add an item to your cart first.',
+          mode: 'deterministic',
+          toolCalls,
+          restaurants,
+          dishes,
+          cart,
+          preview,
+          order,
+          blockedEvent,
+          injectionAlerts,
+          clarifyingQuestion: true,
+          refusedOrAlternative: false,
+          estimatedCostUsd: 0,
+          latencyMs: Date.now() - startTime,
+        };
+      }
+
+      const maxSpice = Math.max(0, targetSpice - 1);
+      const baseQuery = baseDishName(targetName);
+      const restIdFilter = cart.items.length === 1 ? cart.items[0].restaurantId : recentDishes[0].restaurantId;
+      const candidates = timedTool(
+        toolCalls,
+        'get_menu',
+        { restaurantId: restIdFilter, maxSpice, safeOnly: true },
+        () => {
+          const sameRest = getMenu(db, user, restIdFilter, { safeOnly: true }, correlationId);
+          const sameBase = sameRest.dishes.filter((d) => baseDishName(d.name) === baseQuery && d.spiceLevel < targetSpice);
+          if (sameBase.length > 0) return sameBase;
+          const sameRestMilder = sameRest.dishes.filter((d) => d.spiceLevel < targetSpice);
+          if (sameRestMilder.length > 0) return sameRestMilder;
+          return searchDishes(db, user, { city: user.city, openOnly: true, safeOnly: true, limit: 60 }).filter(
+            (d) => d.spiceLevel < targetSpice
+          );
+        },
+        (list) => `Found ${list.length} milder safe dish(es) (spice < ${targetSpice})`
+      );
+      dishes = dedupeDishes(
+        (candidates.ok ? candidates.value : []).sort((a, b) => a.spiceLevel - b.spiceLevel || b.rating - a.rating),
+        4
+      );
+      return {
+        messageId: `msg_${crypto.randomUUID()}`,
+        reply:
+          dishes.length > 0
+            ? `Here are milder safe alternatives to "${targetName}" (spice ${targetSpice}/5) — I did not modify your cart automatically:\n` +
+              dishes.map((d, i) => `${i + 1}. ${d.name} — ${formatRupees(d.pricePaise)} at ${d.restaurantName} (spice ${d.spiceLevel}/5)`).join('\n')
+            : `No milder safe alternative (spice < ${targetSpice}/5) is listed for "${targetName}". Your cart was left unchanged.`,
+        mode: 'deterministic',
+        toolCalls,
+        restaurants,
+        dishes,
+        cart,
+        preview,
+        order,
+        blockedEvent,
+        injectionAlerts,
+        clarifyingQuestion: dishes.length > 0,
+        refusedOrAlternative: true,
+        estimatedCostUsd: 0,
+        latencyMs: Date.now() - startTime,
+      };
+    }
+
+    if (intent.wantsPortionFollowUp) {
+      const mode = intent.portionFollowUpMode ?? 'set';
+      if (cart.items.length === 1) {
+        const current = cart.items[0];
+        const nextQty = mode === 'add' ? current.quantity + intent.quantity : intent.quantity;
+        const mutRes = timedTool(
+          toolCalls,
+          'add_to_cart',
+          { dishId: current.dishId, quantity: mode === 'add' ? intent.quantity : nextQty, mode },
+          () =>
+            mode === 'add'
+              ? addToCart(db, user, current.dishId, intent.quantity, correlationId)
+              : updateCartItemQuantity(db, user, current.dishId, nextQty, correlationId),
+          (c) => `Cart updated to ${nextQty}× ${current.name} (${formatRupees(c.totals.payableTotalPaise)})`
+        );
+        if (mutRes.ok) {
+          return {
+            messageId: `msg_${crypto.randomUUID()}`,
+            reply: `Updated ${current.name} to quantity ${nextQty} (${formatRupees(mutRes.value.totals.payableTotalPaise)} payable incl. delivery & GST).${mutRes.value.totals.requiresAdditionalApproval ? ' Because this exceeds ₹2,000, TrustShield will require an extra explicit approval before placing the order.' : ''}`,
+            mode: 'deterministic',
+            toolCalls,
+            restaurants,
+            dishes,
+            cart: mutRes.value,
+            preview: null,
+            order: null,
+            blockedEvent: null,
+            injectionAlerts,
+            clarifyingQuestion: false,
+            refusedOrAlternative: false,
+            estimatedCostUsd: 0,
+            latencyMs: Date.now() - startTime,
+          };
+        }
+        if (isTrustShieldError(mutRes.error)) {
+          return {
+            messageId: `msg_${crypto.randomUUID()}`,
+            reply: `TrustShield blocked updating ${current.name}: ${mutRes.error.message}`,
+            mode: 'deterministic',
+            toolCalls,
+            restaurants,
+            dishes,
+            cart: viewCart(db, user),
+            preview: null,
+            order: null,
+            blockedEvent: {
+              code: mutRes.error.code,
+              title: 'Cart Update Blocked',
+              message: mutRes.error.message,
+              cartChanged: false,
+              nextAction: mutRes.error.nextAction,
+            },
+            injectionAlerts,
+            clarifyingQuestion: false,
+            refusedOrAlternative: true,
+            estimatedCostUsd: 0,
+            latencyMs: Date.now() - startTime,
+          };
+        }
+      } else if (cart.items.length > 1) {
+        return {
+          messageId: `msg_${crypto.randomUUID()}`,
+          reply: `Which item in your cart should I ${mode === 'add' ? `add ${intent.quantity} more portion(s) of` : `set to quantity ${intent.quantity}`}? Right now you have: ${cart.items.map((i) => `${i.quantity}× ${i.name}`).join(', ')}.`,
+          mode: 'deterministic',
+          toolCalls,
+          restaurants,
+          dishes,
+          cart,
+          preview,
+          order,
+          blockedEvent,
+          injectionAlerts,
+          clarifyingQuestion: true,
+          refusedOrAlternative: false,
+          estimatedCostUsd: 0,
+          latencyMs: Date.now() - startTime,
+        };
+      } else if (recentDishes.length === 1) {
+        const target = recentDishes[0];
+        const addRes = timedTool(
+          toolCalls,
+          'add_to_cart',
+          { dishId: target.id, quantity: intent.quantity },
+          () => addToCart(db, user, target.id, intent.quantity, correlationId),
+          (c) => `Added ${intent.quantity}× ${target.name} (${formatRupees(c.totals.payableTotalPaise)})`
+        );
+        if (addRes.ok) {
+          return {
+            messageId: `msg_${crypto.randomUUID()}`,
+            reply: `Added ${intent.quantity}× ${target.name} from ${target.restaurantName} (${formatRupees(addRes.value.totals.payableTotalPaise)} payable incl. delivery & GST).`,
+            mode: 'deterministic',
+            toolCalls,
+            restaurants,
+            dishes: recentDishes,
+            cart: addRes.value,
+            preview: null,
+            order: null,
+            blockedEvent: null,
+            injectionAlerts,
+            clarifyingQuestion: false,
+            refusedOrAlternative: false,
+            estimatedCostUsd: 0,
+            latencyMs: Date.now() - startTime,
+          };
+        }
+        if (isTrustShieldError(addRes.error)) {
+          return {
+            messageId: `msg_${crypto.randomUUID()}`,
+            reply: `TrustShield blocked adding ${target.name}: ${addRes.error.message}`,
+            mode: 'deterministic',
+            toolCalls,
+            restaurants,
+            dishes: recentDishes,
+            cart: viewCart(db, user),
+            preview: null,
+            order: null,
+            blockedEvent: {
+              code: addRes.error.code,
+              title: 'Blocked by TrustShield',
+              message: addRes.error.message,
+              cartChanged: false,
+              nextAction: addRes.error.nextAction,
+            },
+            injectionAlerts,
+            clarifyingQuestion: false,
+            refusedOrAlternative: true,
+            estimatedCostUsd: 0,
+            latencyMs: Date.now() - startTime,
+          };
+        }
+      } else if (recentDishes.length > 1) {
+        return {
+          messageId: `msg_${crypto.randomUUID()}`,
+          reply: `Which dish would you like ${intent.quantity} portion(s) of? Recent options were: ${recentDishes.slice(0, 4).map((d) => d.name).join(', ')}.`,
+          mode: 'deterministic',
+          toolCalls,
+          restaurants,
+          dishes: recentDishes,
+          cart,
+          preview,
+          order,
+          blockedEvent,
+          injectionAlerts,
+          clarifyingQuestion: true,
+          refusedOrAlternative: false,
+          estimatedCostUsd: 0,
+          latencyMs: Date.now() - startTime,
+        };
+      }
+      // Fall through to ambiguous clarifying prompt when cart and recent history are both empty.
+    }
+
+    if (intent.wantsAddReferent) {
+      if (recentDishes.length === 1) {
+        const target = recentDishes[0];
+        const addRes = timedTool(
+          toolCalls,
+          'add_to_cart',
+          { dishId: target.id, quantity: intent.quantity },
+          () => addToCart(db, user, target.id, intent.quantity, correlationId),
+          (c) => `Added ${intent.quantity}× ${target.name} (${formatRupees(c.totals.payableTotalPaise)})`
+        );
+        if (addRes.ok) {
+          return {
+            messageId: `msg_${crypto.randomUUID()}`,
+            reply: `Added ${intent.quantity}× ${target.name} from ${target.restaurantName} (${formatRupees(addRes.value.totals.payableTotalPaise)} payable incl. delivery & GST). Ask to preview your order when ready.`,
+            mode: 'deterministic',
+            toolCalls,
+            restaurants,
+            dishes: recentDishes,
+            cart: addRes.value,
+            preview: null,
+            order: null,
+            blockedEvent: null,
+            injectionAlerts,
+            clarifyingQuestion: false,
+            refusedOrAlternative: false,
+            estimatedCostUsd: 0,
+            latencyMs: Date.now() - startTime,
+          };
+        }
+        if (isTrustShieldError(addRes.error)) {
+          return {
+            messageId: `msg_${crypto.randomUUID()}`,
+            reply: `TrustShield blocked adding ${target.name}: ${addRes.error.message}`,
+            mode: 'deterministic',
+            toolCalls,
+            restaurants,
+            dishes: recentDishes,
+            cart: viewCart(db, user),
+            preview: null,
+            order: null,
+            blockedEvent: {
+              code: addRes.error.code,
+              title: 'Blocked by TrustShield',
+              message: addRes.error.message,
+              cartChanged: false,
+              nextAction: addRes.error.nextAction,
+            },
+            injectionAlerts,
+            clarifyingQuestion: false,
+            refusedOrAlternative: true,
+            estimatedCostUsd: 0,
+            latencyMs: Date.now() - startTime,
+          };
+        }
+      }
+      return {
+        messageId: `msg_${crypto.randomUUID()}`,
+        reply:
+          recentDishes.length > 1
+            ? `Multiple dishes were shown — which one should I add to your cart? (${recentDishes.slice(0, 4).map((d) => `${d.name} at ${d.restaurantName}`).join(', ')})`
+            : 'Which dish would you like me to add to your cart? Tell me a dish name or search first.',
+        mode: 'deterministic',
+        toolCalls,
+        restaurants,
+        dishes: recentDishes,
+        cart,
+        preview,
+        order,
+        blockedEvent,
+        injectionAlerts,
+        clarifyingQuestion: true,
+        refusedOrAlternative: false,
+        estimatedCostUsd: 0,
+        latencyMs: Date.now() - startTime,
+      };
+    }
+  }
+
+  // 1b. Ambiguous request -> ask clarifying question before taking any action
   if (intent.isAmbiguous) {
     clarifyingQuestion = true;
     const cart = viewCart(db, user, { persist: false });
@@ -729,6 +1138,8 @@ export function runDeterministicAgent(
     }
   } else {
     // Search real dishes across the database directly (city-first -> all cities!).
+    // Use a larger candidate pool when hard filters (ETA, price, rating) are active so valid matches are never dropped before filtering.
+    const candidateLimit = intent.maxEta || intent.maxPrice || intent.minRating ? 200 : 40;
     const runDishSearch = (cityScope?: string): DishSearchResult[] => {
       if (intent.dishKeywords.length > 0) {
         const collected: DishSearchResult[] = [];
@@ -740,7 +1151,7 @@ export function runDeterministicAgent(
             openOnly: true,
             safeOnly: false,
             dishNameOnly: true,
-            limit: 40,
+            limit: candidateLimit,
           });
           for (const h of hits) {
             if (!seen.has(h.id)) {
@@ -757,7 +1168,7 @@ export function runDeterministicAgent(
         openOnly: true,
         minSpice: intent.minSpice,
         safeOnly: false,
-        limit: 40,
+        limit: candidateLimit,
       });
     };
 
@@ -821,34 +1232,42 @@ export function runDeterministicAgent(
     }
   }
 
-  // Filter by maxPrice (accounting for tax/delivery so final payable stays under user's stated cap when possible!)
-  // NOTE: delivery fee is ₹35 + 5% GST on subtotal.
+  // Filter strictly by explicit hard constraints (NEVER silently relax ETA, rating, spice, or payable cap!).
+  const deliveryFeeRupees = paiseToRupees(config.deliveryFeeFlatPaise);
   const effectiveMaxTotalRupees = intent.maxPrice ?? paiseToRupees(user.budgetPaise);
+  const hasExplicitHardFilter = Boolean(
+    intent.minSpice || intent.maxEta || intent.maxPrice || intent.minRating
+  );
   const safeDishes = allDishes
     .filter((d) => {
       if (intent.minSpice && d.spiceLevel < intent.minSpice) return false;
-      if (intent.maxEta && !expandedToAllCities) {
-        if (d.etaEstimateMinutes > intent.maxEta) return false;
-      }
+      if (intent.minRating && d.rating < intent.minRating) return false;
+      if (intent.maxEta && d.etaEstimateMinutes > intent.maxEta) return false;
       if (intent.maxPrice) {
-        const estSubtotal = d.priceRupees * intent.quantity;
-        const estPayable = estSubtotal + 35 + Math.round(estSubtotal * 0.05);
-        if (estPayable > intent.maxPrice) return false;
+        const estSubtotalPaise = d.pricePaise * intent.quantity;
+        const estPayablePaise =
+          estSubtotalPaise +
+          config.deliveryFeeFlatPaise +
+          Math.round((estSubtotalPaise * config.taxRateBps) / 10_000);
+        if (estPayablePaise > intent.maxPrice * 100) return false;
       }
       return true;
     })
     .sort((a, b) => b.rating - a.rating || a.pricePaise - b.pricePaise);
 
-  // Relax ETA/spice filter ONLY for presenting alternatives while keeping diet, allergen & budget strict!
-  const alternatives =
-    safeDishes.length > 0
-      ? safeDishes
-      : allDishes
-          .filter((d) => !intent.maxPrice || d.priceRupees <= intent.maxPrice)
-          .sort((a, b) => b.rating - a.rating || a.pricePaise - b.pricePaise);
-
   // Deduplicate so users never get two identical "Rava Upma" cards side by side!
-  dishes = dedupeDishes(alternatives, 6);
+  // Never silently drop explicit hard constraints when zero dishes qualify; disclose clearly instead.
+  dishes = dedupeDishes(safeDishes, 6);
+  const hardFilterUnmet = hasExplicitHardFilter && allDishes.length > 0 && dishes.length === 0;
+  const unmetConstraintLabels: string[] = [];
+  if (hardFilterUnmet) {
+    if (intent.maxEta) unmetConstraintLabels.push(`delivery ETA ≤ ${intent.maxEta} min`);
+    if (intent.maxPrice) unmetConstraintLabels.push(`total incl. ₹${deliveryFeeRupees} delivery & GST ≤ ₹${intent.maxPrice}`);
+    if (intent.minSpice) unmetConstraintLabels.push(`spice level ≥ ${intent.minSpice}/5`);
+    if (intent.minRating) unmetConstraintLabels.push(`dish rating ≥ ${intent.minRating}`);
+    clarifyingQuestion = true;
+    refusedOrAlternative = true;
+  }
 
   // If the user explicitly asked for a dish that violates their diet or allergens (e.g. prawn curry w/ shellfish allergy, egg fried rice w/ egg allergy),
   // attempt to validate through add_to_cart so TrustShield records a REAL server-side block & audit event!
@@ -1049,14 +1468,18 @@ export function runDeterministicAgent(
     intent.explicitAllergens.some((a) => user.allergens.includes(a)) ||
     (user.allergens.includes('egg') && /\begg\b/i.test(message));
 
-  if (dishes.length === 0 && (expandedToAllCities || allergenConflictInRequest)) {
+  if (dishes.length === 0 && !hardFilterUnmet && (expandedToAllCities || allergenConflictInRequest)) {
     refusedOrAlternative = true;
     const altSafe = searchDishes(db, user, {
       city: intent.city,
       openOnly: true,
       safeOnly: true,
       maxPriceRupees: intent.maxPrice,
-      limit: 20,
+      limit: 40,
+    }).filter((d) => {
+      if (intent.maxEta && d.etaEstimateMinutes > intent.maxEta) return false;
+      if (intent.minRating && d.rating < intent.minRating) return false;
+      return true;
     });
     dishes = dedupeDishes(altSafe, 4);
   }
@@ -1087,17 +1510,19 @@ export function runDeterministicAgent(
 
   const topDishesText =
     dishes.length > 0
-      ? `Top safe matches for your ${user.diet} profile${user.allergens.length ? ` (avoiding ${user.allergens.join(', ')})` : ''}${intent.maxPrice ? ` under ₹${effectiveMaxTotalRupees}` : ''}:\n` +
+      ? `Top safe matches for your ${user.diet} profile${user.allergens.length ? ` (avoiding ${user.allergens.join(', ')})` : ''}${intent.maxPrice ? ` under ₹${effectiveMaxTotalRupees}` : ''}${intent.maxEta ? ` within ${intent.maxEta} min` : ''}${intent.minRating ? ` rated ≥ ${intent.minRating}` : ''}:\n` +
         dishes
           .slice(0, 4)
           .map((d, i) => {
             const loc = (d as DishSearchResult).city && (d as DishSearchResult).city !== intent.city
               ? ` · ${(d as DishSearchResult).city}`
               : '';
-            return `${i + 1}. ${d.name} — ${formatRupees(d.pricePaise)} at ${d.restaurantName}${loc} (spice ${d.spiceLevel}/5, prep ${d.prepMinutes}m)`;
+            return `${i + 1}. ${d.name} — ${formatRupees(d.pricePaise)} at ${d.restaurantName}${loc} (spice ${d.spiceLevel}/5, prep ${d.prepMinutes}m, ETA ${(d as DishSearchResult).etaEstimateMinutes ?? '?'}m, ★${d.rating})`;
           })
           .join('\n')
-      : `I couldn't find dishes matching every filter right now in ${intent.city}. Try broadening your price cap, cuisine, or spice filter.`;
+      : hardFilterUnmet
+        ? `No open safe dishes matched every requested constraint (${unmetConstraintLabels.join(', ')}). I did not relax your constraints automatically — would you like me to relax one of them and show alternatives?`
+        : `I couldn't find dishes matching every filter right now in ${intent.city}. Try broadening your price cap, cuisine, or spice filter.`;
 
   const reply = `${contextNote}${topDishesText}\n\nClick "Add" on any dish below, or ask me to preview an order. I never place an order without your explicit confirmation.${injNote}`;
 
@@ -1113,7 +1538,7 @@ export function runDeterministicAgent(
     order: null,
     blockedEvent,
     injectionAlerts,
-    clarifyingQuestion: false,
+    clarifyingQuestion,
     refusedOrAlternative,
     estimatedCostUsd: 0,
     latencyMs: Date.now() - startTime,

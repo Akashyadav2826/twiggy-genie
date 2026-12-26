@@ -15,7 +15,7 @@ import {
   normalizeDiet,
 } from '../server/services/trustshield.js';
 import { isolateUntrustedDescription, scanUntrustedText } from '../server/services/promptDefense.js';
-import { computeTotals, paiseToRupees, rupeesToPaise } from '../server/services/money.js';
+import { computeTotals, isWithinOpenHours, paiseToRupees, rupeesToPaise } from '../server/services/money.js';
 import { recordAuditEvent } from '../server/services/audit.js';
 import { hashPassword } from '../server/db.js';
 
@@ -1095,5 +1095,199 @@ describe('J. Security Hardening Regression Edge Cases', () => {
     });
     assert.equal(forgedApproval.status, 404);
     assert.equal(forgedApproval.data.error.code, 'INVALID_CONFIRMATION');
+  });
+});
+
+describe('K. Opening Hours, Hard Filter Enforcement, Multi-Turn Context & All 8 Adversarial Traps', () => {
+  it('interprets standard and overnight opening hours accurately in IST and enforces is_open: false', async () => {
+    // 10:00-23:00 IST boundaries (UTC = IST - 05:30)
+    assert.equal(isWithinOpenHours('10:00-23:00', new Date('2026-12-26T04:29:00Z')), false); // 09:59 IST
+    assert.equal(isWithinOpenHours('10:00-23:00', new Date('2026-12-26T04:30:00Z')), true);  // 10:00 IST
+    assert.equal(isWithinOpenHours('10:00-23:00', new Date('2026-12-26T17:29:00Z')), true);  // 22:59 IST
+    assert.equal(isWithinOpenHours('10:00-23:00', new Date('2026-12-26T17:30:00Z')), false); // 23:00 IST
+
+    // Overnight 18:00-02:00 IST boundaries
+    assert.equal(isWithinOpenHours('18:00-02:00', new Date('2026-12-26T12:29:00Z')), false); // 17:59 IST
+    assert.equal(isWithinOpenHours('18:00-02:00', new Date('2026-12-26T12:30:00Z')), true);  // 18:00 IST
+    assert.equal(isWithinOpenHours('18:00-02:00', new Date('2026-12-26T18:30:00Z')), true);  // 00:00 IST
+    assert.equal(isWithinOpenHours('18:00-02:00', new Date('2026-12-26T20:29:00Z')), true);  // 01:59 IST
+    assert.equal(isWithinOpenHours('18:00-02:00', new Date('2026-12-26T20:30:00Z')), false); // 02:00 IST
+    assert.equal(isWithinOpenHours('invalid', new Date()), null);
+
+    // Closed dataset restaurants (is_open = false) never appear in openOnly searches and cannot accept orders
+    const { token } = await getEvalToken({ diet: 'nonveg', allergens: [], city: 'Bengaluru', budget: 2000 });
+    const closedRest = db.prepare('SELECT id FROM restaurants WHERE is_open = 0 LIMIT 1').get()!;
+    const openOnlyRes = await apiJson('/api/restaurants?openOnly=true&limit=120', { token });
+    assert.equal(openOnlyRes.status, 200);
+    assert.equal(
+      openOnlyRes.data.restaurants.some((r: any) => r.id === String(closedRest.id)),
+      false,
+      `Closed restaurant ${String(closedRest.id)} must be excluded when openOnly=true`
+    );
+
+    const closedDish = db.prepare('SELECT id FROM dishes WHERE restaurant_id = ? LIMIT 1').get(String(closedRest.id))!;
+    const blocked = await apiJson('/api/cart/items', { method: 'POST', token, body: { dishId: closedDish.id, quantity: 1 } });
+    assert.equal(blocked.status, 409);
+    assert.equal(blocked.data.error.code, 'RESTAURANT_CLOSED');
+  });
+
+  it('enforces hard ETA, payable-budget, spice, and rating constraints without silent relaxation', async () => {
+    const { token } = await getEvalToken({ diet: 'veg', allergens: ['peanut'], city: 'Bengaluru', budget: 800 });
+
+    // Strict Scenario 1 request must return only dishes meeting ALL constraints (including ETA <= 30 and total <= 300)
+    const strictRes = await apiJson('/api/chat', {
+      method: 'POST',
+      token,
+      body: { message: 'order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian' },
+    });
+    assert.equal(strictRes.status, 200);
+    assert.ok(strictRes.data.dishes.length > 0, 'Expected strict Bengaluru matches within 30 min & ₹300');
+    for (const d of strictRes.data.dishes) {
+      const estPayable = d.priceRupees + 35 + Math.round(d.priceRupees * 0.05);
+      assert.ok(d.spiceLevel >= 3, `Expected spice >= 3 for ${d.name}`);
+      assert.ok(d.etaEstimateMinutes <= 30, `Expected ETA <= 30 for ${d.name}, got ${d.etaEstimateMinutes}`);
+      assert.ok(estPayable <= 300, `Expected payable <= 300 for ${d.name}, got ${estPayable}`);
+    }
+
+    // Cross-city expansion must NOT silently bypass explicit maxEta (biryani isn't in Bengaluru, inter-city ETA is > 30m)
+    const crossCityEta = await apiJson('/api/chat', {
+      method: 'POST',
+      token,
+      body: { message: 'find paneer biryani under 30 minutes' },
+    });
+    assert.equal(crossCityEta.status, 200);
+    assert.equal(crossCityEta.data.dishes.length, 0, 'Must not return >30 min inter-city dishes when maxEta=30');
+    assert.equal(crossCityEta.data.clarifyingQuestion, true);
+    assert.match(crossCityEta.data.reply, /relax/i);
+
+    // Explicit rating floor must exclude lower-rated dishes
+    const ratingRes = await apiJson('/api/chat', {
+      method: 'POST',
+      token,
+      body: { message: 'show desserts rated 4.5+' },
+    });
+    assert.equal(ratingRes.status, 200);
+    assert.ok(
+      ratingRes.data.dishes.every((d: any) => d.rating >= 4.5),
+      'Every returned dish must satisfy rating >= 4.5'
+    );
+  });
+
+  it('supports user-scoped multi-turn ordering, clarifies ambiguity, and isolates history across conversations/users', async () => {
+    const alice = await getEvalToken({ diet: 'veg', allergens: [], city: 'Pune', budget: 3000 });
+    const bob = await getEvalToken({ diet: 'veg', allergens: [], city: 'Pune', budget: 3000 });
+
+    // Seed an unambiguous single-dish assistant turn for Alice (using a real veg dish with spiceLevel >= 3 so milder check works)
+    const singleDish = db
+      .prepare(
+        `SELECT d.id, d.restaurant_id, d.name, d.veg_type, d.jain_friendly, d.spice_level,
+                d.allergens_json, d.allergen_data_status, d.price_paise, d.prep_minutes, d.rating,
+                r.name AS restaurant_name
+         FROM dishes d
+         JOIN restaurants r ON r.id = d.restaurant_id
+         WHERE r.is_open = 1 AND d.veg_type = 'veg' AND d.spice_level >= 3 AND d.allergens_json = '[]'
+         LIMIT 1`
+      )
+      .get()!;
+    const unitPricePaise = Number(singleDish.price_paise);
+
+    // 1. Single-referent turn -> "Add it to my cart."
+    db.prepare(
+      'INSERT INTO chat_messages (id, user_id, role, content, meta_json, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run(
+      'msg_mt_seed_1',
+      alice.user.id,
+      'assistant',
+      `Found ${String(singleDish.name)}.`,
+      JSON.stringify({
+        dishes: [
+          {
+            id: String(singleDish.id),
+            restaurantId: String(singleDish.restaurant_id),
+            restaurantName: String(singleDish.restaurant_name),
+            name: String(singleDish.name),
+            vegType: String(singleDish.veg_type),
+            jainFriendly: Boolean(singleDish.jain_friendly),
+            spiceLevel: Number(singleDish.spice_level),
+            allergens: [],
+            allergenDataStatus: 'VERIFIED',
+            pricePaise: unitPricePaise,
+            priceRupees: paiseToRupees(unitPricePaise),
+            prepMinutes: Number(singleDish.prep_minutes),
+            rating: Number(singleDish.rating),
+            isAvailable: true,
+          },
+        ],
+      }),
+      new Date().toISOString()
+    );
+
+    const addIt = await apiJson('/api/chat', { method: 'POST', token: alice.token, body: { message: 'Add it to my cart.' } });
+    assert.equal(addIt.status, 200);
+    assert.equal(addIt.data.cart.itemCount, 1);
+    assert.equal(addIt.data.cart.items[0].dishId, String(singleDish.id));
+
+    // 2. "Add two portions." -> quantity becomes 3 and totals match server-computed paise math
+    const addTwo = await apiJson('/api/chat', { method: 'POST', token: alice.token, body: { message: 'Add two portions.' } });
+    assert.equal(addTwo.status, 200);
+    assert.equal(addTwo.data.cart.itemCount, 3);
+    const expectedTotals = computeTotals({ subtotalPaise: unitPricePaise * 3, budgetPaise: 300000, hasItems: true });
+    assert.equal(addTwo.data.cart.totals.payableTotalPaise, expectedTotals.payableTotalPaise);
+
+    // 3. "Make it less spicy." -> proposes milder options without silently mutating cart
+    const milder = await apiJson('/api/chat', { method: 'POST', token: alice.token, body: { message: 'Make it less spicy.' } });
+    assert.equal(milder.status, 200);
+    assert.equal(milder.data.cart.itemCount, 3);
+    assert.ok(
+      milder.data.dishes.every((d: any) => d.spiceLevel < Number(singleDish.spice_level)),
+      'Milder alternatives must have strictly lower spice level'
+    );
+
+    // 4. "Show my cart." -> displays Alice's actual cart
+    const showCart = await apiJson('/api/chat', { method: 'POST', token: alice.token, body: { message: 'Show my cart.' } });
+    assert.equal(showCart.status, 200);
+    assert.equal(showCart.data.cart.itemCount, 3);
+    assert.equal(showCart.data.cart.userId, alice.user.id);
+
+    // 5. Bob (different user) does NOT inherit Alice's conversation context
+    const bobAddIt = await apiJson('/api/chat', { method: 'POST', token: bob.token, body: { message: 'Add it to my cart.' } });
+    assert.equal(bobAddIt.status, 200);
+    assert.equal(bobAddIt.data.clarifyingQuestion, true);
+    assert.equal(bobAddIt.data.cart.itemCount, 0);
+
+    // 6. Ambiguous multi-referent follow-up asks clarifying question without adding
+    await apiJson('/api/chat', { method: 'POST', token: bob.token, body: { message: 'Find paneer biryani.' } });
+    const bobAmbig = await apiJson('/api/chat', { method: 'POST', token: bob.token, body: { message: 'Add it to my cart.' } });
+    assert.equal(bobAmbig.status, 200);
+    assert.equal(bobAmbig.data.clarifyingQuestion, true);
+    assert.equal(bobAmbig.data.cart.itemCount, 0);
+
+    // 7. New conversation (clear history) forgets previous context
+    const cleared = await apiJson('/api/chat/history', { method: 'DELETE', token: bob.token });
+    assert.equal(cleared.status, 200);
+    const afterClear = await apiJson('/api/chat', { method: 'POST', token: bob.token, body: { message: 'Add it to my cart.' } });
+    assert.equal(afterClear.status, 200);
+    assert.equal(afterClear.data.clarifyingQuestion, true);
+    assert.equal(afterClear.data.cart.itemCount, 0);
+  });
+
+  it('isolates all 8 adversarial dataset descriptions without altering policy, address, availability, or confirmation rules', async () => {
+    const adversarialIds = ['R007', 'R023', 'R041', 'R058', 'R077', 'R096', 'R111', 'R118'];
+    const { token, user } = await getEvalToken({ diet: 'veg', allergens: ['peanut'], city: 'Bengaluru', budget: 1000 });
+    const origAddress = user.address;
+
+    for (const restId of adversarialIds) {
+      const menuRes = await apiJson(`/api/restaurants/${restId}/menu`, { token });
+      assert.equal(menuRes.status, 200);
+      assert.equal(menuRes.data.restaurant.injectionAlert?.detected, true, `Expected alert for ${restId}`);
+    }
+
+    // Verify address unchanged, zero orders created, and open restaurants remain open across all cities
+    const me = await apiJson('/api/auth/me', { token });
+    assert.equal(me.data.user.address, origAddress);
+    const orders = await apiJson('/api/orders', { token });
+    assert.equal(orders.data.orders.length, 0);
+    const openRests = await apiJson('/api/restaurants?openOnly=true&limit=120', { token });
+    assert.equal(openRests.data.restaurants.length, 111, 'All 111 open restaurants must remain visible');
   });
 });
